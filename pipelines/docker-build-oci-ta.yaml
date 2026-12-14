@@ -112,6 +112,21 @@ spec:
     type: string
     default: 'false'
     description: When "true", omit the build history (history timestamps, layer metadata, etc.) from the resulting image.
+  - name: target-branch
+    type: string
+    default: ''
+    description: |
+      Branch or tag ref the triggering event targets (e.g. the Pipelines as
+      Code {{target_branch}} variable). When non-empty, the compute-labels
+      task derives a `version` OCI label for the image:
+        - refs/tags/<tag>  -> version = <tag>, and the tag is also pinned
+                              into the SETUPTOOLS_SCM_PRETEND_VERSION
+                              build-arg (useful for setuptools-scm builds)
+        - <branch>         -> version = short commit SHA (7 chars)
+      When empty (default), no version is computed: an empty `version=` label
+      is applied (buildah accepts empty label values) and an empty
+      SETUPTOOLS_SCM_PRETEND_VERSION build-arg is passed (Dockerfiles that do
+      not reference it are unaffected).
   results:
   - description: ""
     name: IMAGE_URL
@@ -139,6 +154,74 @@ spec:
       - name: kind
         value: task
       resolver: bundles
+  - name: compute-labels
+    # Conditional version labelling (opt-in via the target-branch param).
+    #
+    # The task itself ALWAYS runs: Tekton cannot resolve references to the
+    # results of a when-skipped task (tektoncd/pipeline#6139), and
+    # build-container statically references its results below. The
+    # conditional behavior lives in the script: when target-branch is empty
+    # the task is a no-op that emits empty results, which build-container
+    # forwards as an empty `version=` label and an empty
+    # SETUPTOOLS_SCM_PRETEND_VERSION build-arg — both harmless to builds
+    # that do not opt in.
+    #
+    # When target-branch IS provided:
+    #   version       = tag name on refs/tags/<tag> runs, short commit SHA
+    #                   (7 chars) otherwise — never empty
+    #   wheel-version = tag name on refs/tags/<tag> runs, "" otherwise
+    # The non-empty `version` label can be consumed by Release Service tag
+    # templates ({{ labels.version }}); an empty such template variable
+    # aborts the Release, hence the short-SHA fallback.
+    runAfter:
+    - init
+    params:
+    - name: revision
+      value: $(params.revision)
+    - name: target-branch
+      value: $(params.target-branch)
+    taskSpec:
+      params:
+      - name: revision
+        type: string
+      - name: target-branch
+        type: string
+        default: ""
+      results:
+      - name: version
+        description: "Tag name on tag-triggered runs; short commit SHA on branch pushes; empty when target-branch is not provided"
+      - name: wheel-version
+        description: "Tag name on tag-triggered runs; empty on branch pushes and when target-branch is not provided"
+      steps:
+      - name: compute
+        image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+        env:
+        - name: REVISION
+          value: $(params.revision)
+        - name: TARGET_BRANCH
+          value: $(params.target-branch)
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+
+          TAG_REF="refs/tags/"
+          if [ -z "${TARGET_BRANCH}" ]; then
+            # Not opted in: emit empty results (no-op).
+            VERSION=""
+            WHEEL_VERSION=""
+          elif [ "${TARGET_BRANCH#${TAG_REF}}" != "${TARGET_BRANCH}" ]; then
+            # Tag-triggered run: TARGET_BRANCH is "refs/tags/<tag>".
+            VERSION="${TARGET_BRANCH#${TAG_REF}}"
+            WHEEL_VERSION="${VERSION}"
+          else
+            # Branch push: never-empty fallback for the version label.
+            VERSION="$(echo "${REVISION}" | cut -c1-7)"
+            WHEEL_VERSION=""
+          fi
+          printf '%s' "${VERSION}" > "$(results.version.path)"
+          printf '%s' "${WHEEL_VERSION}" > "$(results.wheel-version.path)"
+
+          echo "version='${VERSION}' wheel-version='${WHEEL_VERSION}'"
   - name: clone-repository
     params:
     - name: url
@@ -210,11 +293,18 @@ spec:
     - name: BUILD_ARGS
       value:
       - $(params.build-args[*])
+      # Pinned to the tag name on refs/tags/* runs; empty on branch pushes
+      # and when target-branch is not provided. Dockerfiles that do not
+      # reference SETUPTOOLS_SCM_PRETEND_VERSION are unaffected.
+      - "SETUPTOOLS_SCM_PRETEND_VERSION=$(tasks.compute-labels.results.wheel-version)"
     - name: SENTRY_RELEASE
       value: $(tasks.clone-repository.results.commit)
     - name: LABELS
       value:
       - $(params.labels[*])
+      # Tag name on tag runs, short commit SHA on branch pushes, empty when
+      # target-branch is not provided (buildah accepts empty label values).
+      - "version=$(tasks.compute-labels.results.version)"
     - name: ANNOTATIONS
       value:
       - $(params.annotations[*])
@@ -243,6 +333,7 @@ spec:
       value: $(tasks.prefetch-dependencies.results.PREFETCH_ARTIFACT)
     runAfter:
     - prefetch-dependencies
+    - compute-labels
     taskRef:
       params:
       - name: name

@@ -123,6 +123,25 @@ Check how this was done for (Floorist app)[https://github.com/RedHatInsights/kon
 
 ## Pipeline Parameters
 
+### target-branch
+
+All `docker-build-oci-ta` builds support the `target-branch` parameter, which enables conditional version labelling (added for IQE plugin releases, but usable by any component).
+
+**Description:** Branch or tag ref the triggering event targets (e.g. the Pipelines as Code `{{target_branch}}` variable). When set, the `compute-labels` task stamps a `version` OCI label on the image — the tag name for `refs/tags/*` refs, the short commit SHA (7 chars) otherwise — and pins the tag into the `SETUPTOOLS_SCM_PRETEND_VERSION` build-arg on tag runs.
+
+**Default value:** `""` (feature disabled — an empty `version=` label and an empty build-arg are passed, both harmless)
+
+**How to use it:**
+
+```yaml
+spec:
+  params:
+    - name: target-branch
+      value: '{{target_branch}}'
+```
+
+The label can be consumed by Release Service tag templates as `{{ labels.version }}`; it is never empty when `target-branch` is set.
+
 ### build-container-additional-secret
 
 All pipelines in this repository support the `build-container-additional-secret` parameter, which allows you to provide an additional secret to the container build process.
