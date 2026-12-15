@@ -1,27 +1,48 @@
 # IQE Plugin Konflux Pipelines
 
-Shared Konflux build pipelines for IQE test-plugin images.  Every `iqe-*-plugin`
+Shared Konflux build pipeline for IQE test-plugin images. Every `iqe-*-plugin`
 repository that publishes images to
-`quay.io/redhat-services-prod/insights-management-tenant/iqe-plugins/` can
-reference these pipelines instead of embedding a 500-line `pipelineSpec` in its
-own `.tekton/` directory.
+`quay.io/redhat-services-prod/insights-management-tenant/iqe-plugins/`
+references the pipeline in this folder remotely instead of embedding a
+~550-line inline `pipelineSpec` in its own `.tekton/` directory.
 
 ## Pipelines
 
-| File | Pipeline name | Used for |
+| Event | Pipeline | Definition |
 |---|---|---|
-| `iqe-plugin-push.yaml` | `iqe-plugin-push` | Push to default branch **and** calver tag events |
-| `iqe-plugin-pr.yaml` | `iqe-plugin-pr` | Pull-request / merge-request checks |
+| Push to default branch **and** calver tags (`refs/tags/v*`) | `iqe-plugin-push` | [`iqe-plugin-push.yaml`](iqe-plugin-push.yaml) — this folder |
+| Pull request / merge request | `docker-build-oci-ta` | [`pipelines/docker-build-oci-ta.yaml`](../docker-build-oci-ta.yaml) — referenced directly, no IQE-specific file |
 
-### What makes these pipelines IQE-specific
+## Why only one IQE-specific file
 
-#### `iqe-plugin-push` — `compute-labels` task
+### Push side — a dedicated pipeline is unavoidable
 
-The `iqe-plugins` ReleasePlanAdmission (RPA) uses `{{ labels.version }}` in its
-image tag templates.  The Release Service raises `ValueError` and aborts the
-entire Release when that variable resolves to an empty string.
+The `compute-labels` task derives the OCI `version` label and the wheel
+version **at run time** (from the tag ref and commit SHA), and those results
+must be wired into `build-container`'s `LABELS` and `BUILD_ARGS` *inside the
+pipeline definition*: PipelineRun params are evaluated before any task runs
+and cannot reference task results. The task and its wiring therefore live in
+`iqe-plugin-push.yaml`.
 
-The push pipeline adds an inline `compute-labels` task (runs in parallel with
+### PR side — nothing IQE-specific is needed
+
+PR images are ephemeral (5-day expiry) and never reach the Release Service,
+so no `version` label is required. MR PipelineRuns reference the shared
+upstream [`docker-build-oci-ta.yaml`](../docker-build-oci-ta.yaml) directly,
+pinned to a release tag, passing a few params — the same pattern as
+[remediations-consumer](https://github.com/RedHatInsights/remediations-consumer/blob/master/.tekton/remediations-consumer-pull-request.yaml).
+The PR side automatically tracks upstream pipeline evolution at
+pinned-version bumps, with zero IQE maintenance.
+
+## What `iqe-plugin-push` adds over `docker-build-oci-ta`
+
+### `compute-labels` task
+
+The `iqe-plugins` ReleasePlanAdmission (RPA) uses `{{ labels.version }}` in
+its image tag templates. The Release Service raises `ValueError` and aborts
+the entire Release when that variable resolves to an empty string.
+
+`iqe-plugin-push` adds an inline `compute-labels` task (runs in parallel with
 `clone-repository` after `init`) that derives two Tekton results:
 
 | Result | Tag-triggered run | Branch push |
@@ -32,13 +53,6 @@ The push pipeline adds an inline `compute-labels` task (runs in parallel with
 `build-container` then receives:
 - `LABELS` += `version=$(tasks.compute-labels.results.version)` — stamps the OCI label
 - `BUILD_ARGS` += `SETUPTOOLS_SCM_PRETEND_VERSION=$(tasks.compute-labels.results.wheel-version)` — pins the Python wheel version on tag builds
-
-#### `iqe-plugin-pr` — ephemeral images
-
-Identical security scan suite as the push pipeline but without `compute-labels`:
-PR images are ephemeral and never consumed by the Release Service, so the OCI
-`version` label is not required.  Images expire after **5 days** by default
-(`image-expires-after: "5d"`).
 
 ## Onboarding a new plugin
 
@@ -53,9 +67,9 @@ PR images are ephemeral and never consumed by the Release Service, so the OCI
 Create these two files, substituting `<plugin>` for the actual plugin name
 (e.g. `iqe-advisor-plugin`), `<default-branch>` for the repo's default branch
 (`main` or `master` — check with `git remote show origin | grep "HEAD branch"`),
-and `<pipeline-ref>` for the desired version tag or `main`:
+and `<ref>` for the pinned pipeline version tag (e.g. `v1.81.0`):
 
-> **Tip:** Use a pinned version tag (e.g. `v2.0.0`) so MintMaker auto-bumps it
+> **Tip:** Pin a version tag rather than `main` so MintMaker auto-bumps it
 > via PR when a new release is published — no manual SHA chasing required.
 
 **`.tekton/<plugin>-push.yaml`**
@@ -73,7 +87,7 @@ metadata:
     pipelinesascode.tekton.dev/on-event: "[push]"
     pipelinesascode.tekton.dev/on-target-branch: "[<default-branch>, refs/tags/v*]"
     pipelinesascode.tekton.dev/pipeline: >-
-      https://github.com/RedHatInsights/konflux-pipelines/raw/<pipeline-ref>/pipelines/iqe/iqe-plugin-push.yaml
+      https://github.com/RedHatInsights/konflux-pipelines/raw/<ref>/pipelines/iqe/iqe-plugin-push.yaml
   labels:
     appstudio.openshift.io/application: iqe-plugins
     appstudio.openshift.io/component: <plugin>
@@ -88,6 +102,8 @@ spec:
     value: '{{revision}}'
   - name: output-image
     value: quay.io/redhat-user-workloads/insights-management-tenant/iqe-plugins/<plugin>:{{revision}}
+  # Pass PaC {{target_branch}} so compute-labels can distinguish tag runs
+  # (refs/tags/vYYYY.MM.DD.P) from branch pushes (plain branch name).
   - name: target-branch
     value: '{{target_branch}}'
   pipelineRef:
@@ -103,6 +119,9 @@ status: {}
 
 **`.tekton/<plugin>-pull-request.yaml`**
 
+References the shared upstream pipeline directly — no IQE-specific pipeline
+file exists for PR events.
+
 ```yaml
 apiVersion: tekton.dev/v1
 kind: PipelineRun
@@ -116,7 +135,7 @@ metadata:
     pipelinesascode.tekton.dev/max-keep-runs: "3"
     pipelinesascode.tekton.dev/on-cel-expression: event == "pull_request" && target_branch == "<default-branch>"
     pipelinesascode.tekton.dev/pipeline: >-
-      https://github.com/RedHatInsights/konflux-pipelines/raw/<pipeline-ref>/pipelines/iqe/iqe-plugin-pr.yaml
+      https://github.com/RedHatInsights/konflux-pipelines/raw/<ref>/pipelines/docker-build-oci-ta.yaml
   labels:
     appstudio.openshift.io/application: iqe-plugins
     appstudio.openshift.io/component: <plugin>
@@ -131,10 +150,16 @@ spec:
     value: '{{revision}}'
   - name: output-image
     value: quay.io/redhat-user-workloads/insights-management-tenant/iqe-plugins/<plugin>:on-pr-{{revision}}
+  # Ephemeral PR images: expire after 5 days, skip source image, skip
+  # Coverity (targets C/C++; Python plugins gain nothing from it).
   - name: image-expires-after
     value: 5d
+  - name: build-source-image
+    value: "false"
+  - name: skip-sast-coverity-check
+    value: "true"
   pipelineRef:
-    name: iqe-plugin-pr
+    name: docker-build-oci-ta
   taskRunTemplate:
     serviceAccountName: build-pipeline-<plugin>
   workspaces:
@@ -265,10 +290,10 @@ remote-pipeline annotation:
     workspaces: [...]
 ```
 
-**After** (remote reference — 3 lines):
+**After** (remote reference):
 ```yaml
     pipelinesascode.tekton.dev/pipeline: >-
-      https://github.com/RedHatInsights/konflux-pipelines/raw/<pipeline-ref>/pipelines/iqe/iqe-plugin-push.yaml
+      https://github.com/RedHatInsights/konflux-pipelines/raw/<ref>/pipelines/iqe/iqe-plugin-push.yaml
   ...
   pipelineRef:
     name: iqe-plugin-push
@@ -280,13 +305,17 @@ Also ensure the push PipelineRun passes `target-branch`:
     value: '{{target_branch}}'
 ```
 
-## Pipeline task bundle updates
+## Maintenance
 
-Task bundle SHAs in `iqe-plugin-push.yaml` and `iqe-plugin-pr.yaml` are kept
-up to date by MintMaker/Renovate targeting **this repository only**.  Plugin
-repos no longer receive per-repo bundle-update PRs.
-
-When a new version of these pipelines is released (e.g. `v2.1.0`), MintMaker
-will open a PR in each consuming plugin repo to bump the `<pipeline-ref>` in the
-`pipelinesascode.tekton.dev/pipeline` annotation — one small PR per plugin
-rather than one large bundle-SHA PR per pipeline per plugin.
+- **Task bundle SHAs** in `iqe-plugin-push.yaml` are bumped automatically by
+  MintMaker/Renovate ([example](https://github.com/RedHatInsights/konflux-pipelines/pull/327)),
+  the same as every other pipeline in this repo. With automerge enabled
+  ([#263](https://github.com/RedHatInsights/konflux-pipelines/pull/263)) those
+  bumps are zero-touch.
+- **Version pinning:** plugin repos pin the pipeline URL to a release tag
+  (e.g. `raw/v1.81.0/...`), the pattern already used by
+  [remediations-consumer](https://github.com/RedHatInsights/remediations-consumer/blob/master/.tekton/remediations-consumer-pull-request.yaml).
+  When a new release is published, MintMaker opens a small PR in each
+  consuming repo to bump the tag.
+- **The PR side needs no IQE maintenance at all** — it references the shared
+  `docker-build-oci-ta.yaml`, which this repo already maintains.
