@@ -228,9 +228,10 @@ spec:
     - name: SINGLE_COMPONENT
       value: 'true'
   application: iqe-plugins
+  # MUST be `application` — see the warning below this template.
   contexts:
-    - description: Component Testing
-      name: component_<plugin>
+    - description: Execute for all Snapshot types
+      name: application
   resolverRef:
     params:
       - name: url
@@ -241,6 +242,15 @@ spec:
         value: pipelines/enterprise-contract/0.1/enterprise-contract.yaml
     resolver: git
 ```
+
+> **⚠️ ITS context must be `application`, not `component_<plugin>`.**
+> The Integration Service matches ITS against Snapshot event-type contexts
+> (`push`, `pull_request`, `application`). A component-scoped context alone
+> does not match `pull_request` Snapshots: the ITS is skipped, the Snapshot
+> sits with no conditions set, and Enterprise Contract shows as *pending*
+> forever on MR builds. This bit the `iqe-platform-ui-plugin` pilot (root
+> cause confirmed with the Konflux team; fix in konflux-release-data,
+> IQE-4578).
 
 Add the component to `kustomization.yaml` in the same directory:
 
